@@ -61,6 +61,48 @@ const dbConf = {
 // ============================================================================
 const FIELD_SEP = "\x1f"; // Unit Separator — 일반 데이터에 등장하지 않음
 
+/** PostgreSQL 자식 프로세스에 공통으로 주입할 환경변수.
+ *  서버/클라이언트 양쪽의 메시지 로케일을 영어로 강제 시도. */
+function pgChildEnv() {
+  return {
+    ...process.env,
+    PGPASSWORD: dbConf.password,
+    PGCLIENTENCODING: "UTF8",
+    LC_MESSAGES: "C",
+    LANG: "C",
+    // 서버 측 세션 옵션 — 인증 후 메시지에 영향. 인증 단계 메시지엔 무력할 수 있음.
+    PGOPTIONS: "-c lc_messages=C",
+  };
+}
+
+/** stderr Buffer 를 안전하게 문자열로 변환.
+ *  - utf-8 로 디코드 가능하면 그대로 반환 (영문/UTF-8 한글 모두 OK)
+ *  - 디코드 실패(=cp949 등 비-UTF8 바이트 포함) 시 ASCII printable + 줄바꿈만 추출.
+ *    한글 부분은 사라지지만 영문 키워드("FATAL", DB 이름 등) 와 깨짐 0 보장. */
+function safeDecodeStderr(buffer) {
+  if (!buffer || buffer.length === 0) return "";
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer).trim();
+  } catch {
+    let out = "";
+    let lastWasSpace = false;
+    for (let i = 0; i < buffer.length; i++) {
+      const b = buffer[i];
+      if (b === 0x0A || b === 0x0D) {
+        out += String.fromCharCode(b);
+        lastWasSpace = false;
+      } else if (b >= 0x20 && b <= 0x7E) {
+        out += String.fromCharCode(b);
+        lastWasSpace = false;
+      } else if (!lastWasSpace) {
+        out += " ";
+        lastWasSpace = true;
+      }
+    }
+    return out.replace(/ +/g, " ").replace(/\n +/g, "\n").trim();
+  }
+}
+
 function psqlExec(sql, opts = {}) {
   const args = [
     "-h", dbConf.host,
@@ -71,14 +113,8 @@ function psqlExec(sql, opts = {}) {
     "-F", FIELD_SEP,
     "-c", sql,
   ];
-  const result = spawnSync("psql", args, {
-    env: {
-      ...process.env,
-      PGPASSWORD: dbConf.password,
-      PGCLIENTENCODING: "UTF8",
-    },
-    encoding: "utf-8",
-  });
+  // encoding 옵션을 주지 않아 Buffer 로 받는다 — stderr 만 별도 안전 디코드.
+  const result = spawnSync("psql", args, { env: pgChildEnv() });
   if (result.error) {
     if (result.error.code === "ENOENT") {
       throw new Error("psql 실행 파일을 찾을 수 없습니다. PostgreSQL 의 bin 디렉터리를 PATH 에 추가하세요.");
@@ -86,9 +122,75 @@ function psqlExec(sql, opts = {}) {
     throw result.error;
   }
   if (result.status !== 0) {
-    throw new Error(`psql 실패 (exit=${result.status}):\n${result.stderr}`);
+    const stderr = safeDecodeStderr(result.stderr);
+    const lower = stderr.toLowerCase();
+    let hint = "";
+    if (lower.includes("password authentication failed") || lower.includes("authentication failed")) {
+      hint = `PostgreSQL 비밀번호가 잘못됐습니다 (user=${dbConf.user}). 설정의 DbPassword 값을 확인하세요.`;
+    } else if (lower.includes("does not exist") && lower.includes("database")) {
+      hint = `데이터베이스 "${opts.database || dbConf.database}" 가 존재하지 않습니다. PostgreSQL 에 DB 를 먼저 생성하세요.`;
+    } else if (lower.includes("connection refused") || lower.includes("could not connect")) {
+      hint = `PostgreSQL 서버(${dbConf.host}:${dbConf.port}) 에 연결할 수 없습니다. 서버가 실행 중인지 확인하세요.`;
+    } else if (lower.includes("role") && lower.includes("does not exist")) {
+      hint = `PostgreSQL 사용자(role) "${dbConf.user}" 가 존재하지 않습니다.`;
+    } else if (lower.includes("no pg_hba.conf entry")) {
+      hint = `PostgreSQL pg_hba.conf 가 ${dbConf.host} 에서의 접속을 허용하지 않습니다.`;
+    }
+    throw new Error(
+      `psql 실패 (exit=${result.status})${hint ? " — " + hint : ""}\n--- stderr ---\n${stderr}`,
+    );
   }
-  return result.stdout;
+  return (result.stdout || Buffer.alloc(0)).toString("utf-8");
+}
+
+/** 사전 체크 — 인증/연결/대상 DB 존재 여부를 시스템 DB(`postgres`) 접속으로 검사.
+ *  실패 시 명확한 한글 메시지로 throw. 본격 검증 전에 호출해 사용자에게 즉시 안내. */
+function preflightCheck() {
+  const targetDb = dbConf.database;
+  const sql = `SELECT 1 FROM pg_database WHERE datname='${targetDb.replace(/'/g, "''")}'`;
+  const args = [
+    "-h", dbConf.host,
+    "-p", String(dbConf.port),
+    "-U", dbConf.user,
+    "-d", "postgres",
+    "-tA", "-c", sql,
+  ];
+  const result = spawnSync("psql", args, { env: pgChildEnv() });
+
+  if (result.error) {
+    if (result.error.code === "ENOENT") {
+      throw new Error("psql 실행 파일을 찾을 수 없습니다. PostgreSQL 의 bin 디렉터리를 PATH 에 추가하세요.");
+    }
+    throw result.error;
+  }
+
+  if (result.status !== 0) {
+    const stderr = safeDecodeStderr(result.stderr);
+    const lower = stderr.toLowerCase();
+    if (lower.includes("password authentication") || lower.includes("authentication failed")) {
+      throw new Error(`PostgreSQL 비밀번호가 잘못됐습니다 (user=${dbConf.user}). 설정의 DbPassword 값을 확인하세요.`);
+    }
+    if (lower.includes("connection refused") || lower.includes("could not connect") || lower.includes("could not translate host name")) {
+      throw new Error(`PostgreSQL 서버(${dbConf.host}:${dbConf.port}) 에 연결할 수 없습니다. 서버가 실행 중인지 확인하세요.`);
+    }
+    if (lower.includes("role") && lower.includes("does not exist")) {
+      throw new Error(`PostgreSQL 사용자(role) "${dbConf.user}" 가 존재하지 않습니다.`);
+    }
+    if (lower.includes("no pg_hba.conf entry")) {
+      throw new Error(`PostgreSQL pg_hba.conf 가 ${dbConf.host} 에서의 접속을 허용하지 않습니다.`);
+    }
+    throw new Error(`PostgreSQL 사전 체크 실패 (exit=${result.status})\n--- stderr ---\n${stderr}`);
+  }
+
+  const stdout = (result.stdout || Buffer.alloc(0)).toString("utf-8").trim();
+  if (stdout !== "1") {
+    throw new Error(
+      `데이터베이스 "${targetDb}" 가 존재하지 않습니다 (host=${dbConf.host}:${dbConf.port}). ` +
+      `설정의 DbName 값을 확인하거나 PostgreSQL 에 DB 를 먼저 생성하세요.`,
+    );
+  }
+
+  info(`사전 체크 통과 — 인증 OK, DB "${targetDb}" 존재 확인`);
 }
 
 /** psql 결과를 행/필드 2차원 배열로. 빈 줄 무시.
@@ -323,6 +425,14 @@ function main() {
   section("자동화 시작");
   info(`projectRoot=${projectRoot}`);
   info(`db=${dbConf.host}:${dbConf.port}/${dbConf.database} user=${dbConf.user}`);
+
+  // 사전 체크 — 인증/연결/DB 존재 — 명확한 한글 메시지로 빠른 실패.
+  try {
+    preflightCheck();
+  } catch (e) {
+    error(e.message);
+    return EXIT_ENV_ERROR;
+  }
 
   let meta;
   try {
